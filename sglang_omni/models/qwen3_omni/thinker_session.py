@@ -80,8 +80,11 @@ class ThinkerHistory:
     pending: PendingTurn | None = None
     # Note (Junnan Li): A truncate of a committed reply cuts KV the native session cannot cut, so units re-prefill the whole history until one commits with no cut landed while it ran.
     rebuild: bool = False
+    # Note (LayerFS Edit-Chain): When rewinding a committed reply without rebuilding is enabled, records the committed prompt boundary (last_reply_start) to rewind to.
+    kept_token_count: int | None = None
     # note (luojiaxuan): Whether the native session of the unit prepared but not yet built is reset; None when no unit waits for its build.
     prepared_reset: bool | None = None
+    prepared_kept_token_count: int | None = None
 
 
 def heard_tokens(audio_end_ms: float) -> int:
@@ -135,12 +138,14 @@ class QwenThinkerSessionAdapter(ARSessionAdapter):
         *,
         speech_enabled: bool,
         is_speculative: bool = False,
+        rewind_on_truncate: bool = False,
     ) -> None:
         self.tokenizer: PreTrainedTokenizerBase = tokenizer
         self.vocab_size: int = vocab_size
         self.thinker_config: Qwen3OmniMoeThinkerConfig = thinker_config
         self.speech_enabled = speech_enabled
         self.is_speculative: bool = is_speculative
+        self.rewind_on_truncate: bool = rewind_on_truncate
         self.end_token_id: int = tokenizer.convert_tokens_to_ids("<|im_end|>")
         self.newline_ids: list[int] = tokenizer.encode("\n", add_special_tokens=False)
         self.states: dict[SessionIdentity, ThinkerHistory] = {}
@@ -202,11 +207,20 @@ class QwenThinkerSessionAdapter(ARSessionAdapter):
                     *generated[:heard],
                     *reply[len(generated) :],
                 ]
-                history.rebuild = True
-                if inflight is not None:
-                    inflight.has_stale_kv = True
+                if (
+                    self.rewind_on_truncate
+                    and inflight is None
+                    and history.prepared_reset is None
+                    and not history.rebuild
+                ):
+                    history.kept_token_count = history.last_reply_start
                 else:
-                    pass
+                    history.kept_token_count = None
+                    history.rebuild = True
+                    if inflight is not None:
+                        inflight.has_stale_kv = True
+                    else:
+                        pass
             else:
                 pass
         else:
@@ -234,11 +248,18 @@ class QwenThinkerSessionAdapter(ARSessionAdapter):
             history.ids = history.ids[: history.last_prompt_start]
             history.model_inputs = history.model_inputs_before_last_prompt
             history.last_turn = None
+            history.kept_token_count = None
             history.rebuild = True
         else:
             pass
+        kept_token_count = None if history.rebuild else history.kept_token_count
+        history.kept_token_count = None
         history.prepared_reset = history.rebuild
-        return ARSessionPreparation(reset_history=history.rebuild)
+        history.prepared_kept_token_count = kept_token_count
+        return ARSessionPreparation(
+            reset_history=history.rebuild,
+            kept_token_count=kept_token_count,
+        )
 
     def build(
         self,
@@ -286,17 +307,30 @@ class QwenThinkerSessionAdapter(ARSessionAdapter):
             )
         # Note (Junnan Li): Encoder lengths replace variable-width attention masks after audio encoding.
         model_inputs.pop("feature_attention_mask", None)
-        prompt_start = len(unit_ids)
-        prefix_model_inputs = unit_model_inputs
-        unit_ids = [*unit_ids, *prompt_ids]
-        unit_model_inputs = merge_model_inputs(unit_model_inputs, model_inputs)
-        # note (luojiaxuan): A truncate between the unit's preparation and its build cannot reset the KV the preparation kept, so the unit appends to it and leaves the rebuild to the next unit.
         is_reset = (
             history.rebuild
             if history.prepared_reset is None
             else history.prepared_reset
         )
+        rewound_from = (
+            history.kept_token_count
+            if history.prepared_reset is None
+            else history.prepared_kept_token_count
+        )
+        history.kept_token_count = None
         history.prepared_reset = None
+        history.prepared_kept_token_count = None
+        if not is_reset and rewound_from is not None:
+            rewound_reply = history.ids[rewound_from:]
+            history.ids = history.ids[:rewound_from]
+            unit_ids = [*rewound_reply, *unit_ids]
+        else:
+            pass
+        prompt_start = len(unit_ids)
+        prefix_model_inputs = unit_model_inputs
+        unit_ids = [*unit_ids, *prompt_ids]
+        unit_model_inputs = merge_model_inputs(unit_model_inputs, model_inputs)
+        # note (luojiaxuan): A truncate between the unit's preparation and its build cannot reset the KV the preparation kept, so the unit appends to it and leaves the rebuild to the next unit.
         native_ids = [*history.ids, *unit_ids] if is_reset else unit_ids
         pipeline_state.prompt = {
             "input_ids": torch.tensor(native_ids, dtype=torch.long),

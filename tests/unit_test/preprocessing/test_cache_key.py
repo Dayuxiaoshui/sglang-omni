@@ -223,3 +223,23 @@ def test_prompt_row_cache_keys_match_on_cpu_and_cuda() -> None:
 
     assert cpu_ids == cuda_ids
     assert len(set(cpu_ids)) == len(cpu_ids)
+
+
+def test_compute_audio_cdc_chunks_shift_invariance_under_leading_jitter() -> None:
+    import numpy as np
+
+    rng = np.random.default_rng(42)
+    base = rng.standard_normal(240000, dtype=np.float32)
+    base_chunks = cache_key.compute_audio_cdc_chunks(
+        base, frame_samples=1920, min_frames=4, avg_frames=8, max_frames=24
+    )
+    assert len(base_chunks) >= 5
+    base_digests = {c.digest for c in base_chunks}
+
+    jitter = (rng.standard_normal(2 * 1920, dtype=np.float32) * 1e-4).astype(np.float32)
+    shifted = np.concatenate([jitter, base])
+    shifted_chunks = cache_key.compute_audio_cdc_chunks(
+        shifted, frame_samples=1920, min_frames=4, avg_frames=8, max_frames=24
+    )
+    matched = sum(1 for c in shifted_chunks if c.digest in base_digests)
+    assert matched >= len(base_chunks) - 2

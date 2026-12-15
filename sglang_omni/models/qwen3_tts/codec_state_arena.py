@@ -382,6 +382,69 @@ class Qwen3TTSCodecStateArena:
             pass
         buffer.index_copy_(0, index, rows.contiguous())
 
+
+    def _validate_usable_slot(self, slot: int, role: str) -> None:
+        if not (0 <= slot < self.scratch_slot):
+            raise ValueError(
+                f"Qwen3-TTS codec state {role} slot {slot} is outside [0, {self.scratch_slot})"
+            )
+        else:
+            pass
+        if slot in self.retired:
+            raise RuntimeError(
+                f"Qwen3-TTS codec state {role} slot {slot} is retired"
+            )
+        else:
+            pass
+
+    def copy_slot(self, src_slot: int, dst_slot: int) -> None:
+        """Copy all incremental codec state (conv histories, transconv overlaps, K/V rings, frame_position) from src_slot to dst_slot in one batched multi-tensor kernel launch."""
+        self._validate_usable_slot(src_slot, "source")
+        self._validate_usable_slot(dst_slot, "destination")
+        if src_slot == dst_slot:
+            return
+        else:
+            pass
+        src_tensors = [
+            buffer[src_slot] for buffer in self._buffers(self.storage) if buffer.numel() > 0
+        ] + [
+            ring.view(-1, self.ring_frames, ring.shape[1])[src_slot]
+            for ring in (*self.key_rings, *self.value_rings)
+        ]
+        dst_tensors = [
+            buffer[dst_slot] for buffer in self._buffers(self.storage) if buffer.numel() > 0
+        ] + [
+            ring.view(-1, self.ring_frames, ring.shape[1])[dst_slot]
+            for ring in (*self.key_rings, *self.value_rings)
+        ]
+        if src_tensors:
+            torch._foreach_copy_(dst_tensors, src_tensors)
+        else:
+            pass
+        self.storage.frame_positions[dst_slot].copy_(
+            self.storage.frame_positions[src_slot]
+        )
+
+    def fork_to_reserved(self, src_slot: int, reserved_slot: int) -> None:
+        """Take a LayerFS-style overlay checkpoint of an active slot into a reserved slot."""
+        if reserved_slot not in self.reserved_slots:
+            raise ValueError(
+                f"Qwen3-TTS codec state slot {reserved_slot} is not in reserved_slots {self.reserved_slots}"
+            )
+        else:
+            pass
+        self.copy_slot(src_slot, reserved_slot)
+
+    def rollback_from_reserved(self, dst_slot: int, reserved_slot: int) -> None:
+        """Restore an active slot from a reserved overlay checkpoint without invalidating CUDA graphs."""
+        if reserved_slot not in self.reserved_slots:
+            raise ValueError(
+                f"Qwen3-TTS codec state slot {reserved_slot} is not in reserved_slots {self.reserved_slots}"
+            )
+        else:
+            pass
+        self.copy_slot(reserved_slot, dst_slot)
+
     def describe(self) -> CodecStateStats:
         return {
             "slots": self._num_slots,  # noqa: leading-underscore

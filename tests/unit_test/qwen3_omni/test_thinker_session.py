@@ -607,3 +607,29 @@ def test_a_truncate_of_a_committed_reply_while_the_next_unit_is_in_flight_outliv
         NEWLINE,
         8,
     ]
+
+
+def test_rewind_on_truncate_rewinds_native_session_without_full_rebuild(
+    adapter: QwenThinkerSessionAdapter,
+) -> None:
+    adapter.rewind_on_truncate = True
+    first = adapter.build(IDENTITY, unit_chunk(1), payload(1, [5], audio_rows=[1.0]))
+    finish(adapter, first, [51, 52, 53, 54, 55, END])
+    adapter.control(IDENTITY, truncate(1, t_ms=CODEC_FRAME_MS))
+    preparation = adapter.prepare_unit(IDENTITY, unit_chunk(2), payload(2, [7]))
+    assert preparation.reset_history is False
+    assert preparation.kept_token_count == len(SYSTEM_PREFIX + [5])
+    second = adapter.build(IDENTITY, unit_chunk(2), payload(2, [7], audio_rows=[2.0]))
+    heard = PREFILL_TEXT_ROWS + 1
+    assert second.req.origin_input_ids == [
+        *[51, 52, 53, 54, 55][:heard],
+        END,
+        NEWLINE,
+        7,
+    ]
+    finish(adapter, second, [70, END])
+    third_prep = adapter.prepare_unit(IDENTITY, unit_chunk(3), payload(3, [8]))
+    assert third_prep.reset_history is False
+    assert third_prep.kept_token_count is None
+    third = adapter.build(IDENTITY, unit_chunk(3), payload(3, [8]))
+    assert third.req.origin_input_ids == [NEWLINE, 8]

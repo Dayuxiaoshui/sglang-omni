@@ -357,3 +357,73 @@ class PromptRowCacheKeys:
             .remainder(PROMPT_ROW_KEY_MODULUS)
         )
         return ((lanes[:, 0] << 31) | lanes[:, 1]).tolist()
+
+
+# --- LayerFS-inspired Acoustic Content-Defined Chunking (CDC) ---
+_CDC_GEAR_TABLE: tuple[int, ...] = tuple(
+    ((i * 6364136223846793005 + 1442695040888963407) & 0xFFFFFFFFFFFFFFFF)
+    for i in range(256)
+)
+
+
+@dataclass(frozen=True, kw_only=True)
+class AcousticCDCChunk:
+    start_sample: int
+    end_sample: int
+    digest: str
+
+
+def compute_audio_cdc_chunks(
+    waveform: np.ndarray | torch.Tensor,
+    *,
+    frame_samples: int = 1920,
+    min_frames: int = 4,
+    avg_frames: int = 8,
+    max_frames: int = 32,
+) -> list[AcousticCDCChunk]:
+    """Split a 1D/2D audio waveform into Content-Defined Chunks (CDC) at frame boundaries."""
+    if isinstance(waveform, torch.Tensor):
+        arr = waveform.detach().cpu().contiguous().numpy()
+    else:
+        arr = np.ascontiguousarray(waveform)
+    flat = arr.reshape(-1)
+    total_samples = int(flat.shape[0])
+    if total_samples == 0:
+        return []
+    else:
+        pass
+    mask = (1 << max(1, int(np.log2(max(2, avg_frames))))) - 1
+    chunks: list[AcousticCDCChunk] = []
+    chunk_start = 0
+    frames_in_chunk = 0
+    rolling = 0
+    cursor = 0
+    while cursor < total_samples:
+        next_cursor = min(cursor + frame_samples, total_samples)
+        frame_bytes = memoryview(flat[cursor:next_cursor])
+        frame_hash = xxhash.xxh3_64_intdigest(frame_bytes)
+        rolling = ((rolling << 1) + _CDC_GEAR_TABLE[frame_hash & 0xFF]) & 0xFFFFFFFFFFFFFFFF
+        frames_in_chunk += 1
+        is_last = next_cursor == total_samples
+        is_cut = (
+            is_last
+            or frames_in_chunk >= max_frames
+            or (frames_in_chunk >= min_frames and (rolling & mask) == 0)
+        )
+        if is_cut:
+            chunk_bytes = memoryview(flat[chunk_start:next_cursor])
+            digest = xxhash.xxh3_64_hexdigest(chunk_bytes)
+            chunks.append(
+                AcousticCDCChunk(
+                    start_sample=chunk_start,
+                    end_sample=next_cursor,
+                    digest=digest,
+                )
+            )
+            chunk_start = next_cursor
+            frames_in_chunk = 0
+            rolling = 0
+        else:
+            pass
+        cursor = next_cursor
+    return chunks

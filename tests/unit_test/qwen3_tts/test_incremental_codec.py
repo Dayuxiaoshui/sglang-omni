@@ -2246,3 +2246,53 @@ def test_real_tts_arena_rings_start_reused_slots_cold_and_keep_rows_apart() -> N
         reused_slots = decode_pair("a", "b")
     assert torch.equal(reused_slots, first_pair)
     assert torch.equal(other_partner[1], first_pair[1])
+
+
+def test_arena_cow_fork_and_rollback_preserves_bit_exact_state() -> None:
+    decoder = Decoder().eval()
+    incremental = Qwen3TTSIncrementalDecoder(decoder)
+    arena = Qwen3TTSCodecStateArena(
+        incremental,
+        num_slots=4,
+        reserved_slots=2,
+        device=torch.device("cpu"),
+        dtype=torch.float32,
+    )
+    slot = arena.acquire()
+    ref_slot = arena.acquire()
+    backup_slot = arena.reserved_slots[0]
+
+    torch.manual_seed(99)
+    codes = torch.randint(0, 16, (1, 2, 24))
+
+    with torch.inference_mode():
+        for c in range(2):
+            chunk = codes[:, :, c * 4 : (c + 1) * 4]
+            s1 = arena.gather([slot])
+            _ = incremental.decode(chunk, s1)
+            arena.scatter([slot], s1)
+
+            s2 = arena.gather([ref_slot])
+            _ = incremental.decode(chunk, s2)
+            arena.scatter([ref_slot], s2)
+
+        arena.fork_to_reserved(slot, backup_slot)
+
+        for c in range(2, 4):
+            chunk = codes[:, :, c * 4 : (c + 1) * 4]
+            s1 = arena.gather([slot])
+            _ = incremental.decode(chunk, s1)
+            arena.scatter([slot], s1)
+
+        arena.rollback_from_reserved(slot, backup_slot)
+
+        next_chunk = codes[:, :, 16:20]
+        s1 = arena.gather([slot])
+        out_rolled_back = incremental.decode(next_chunk, s1)
+        arena.scatter([slot], s1)
+
+        s2 = arena.gather([ref_slot])
+        out_reference = incremental.decode(next_chunk, s2)
+        arena.scatter([ref_slot], s2)
+
+    assert torch.equal(out_rolled_back, out_reference)

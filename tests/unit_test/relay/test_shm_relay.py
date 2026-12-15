@@ -132,3 +132,72 @@ def test_shm_round_trips_zero_byte_tensor() -> None:
         assert dest.numel() == 0
 
     asyncio.run(scenario())
+
+
+def test_shm_segment_pool_reuses_persistent_shm_with_contiguous_slots() -> None:
+    async def scenario() -> None:
+        sender = ShmRelay(
+            engine_id="sender",
+            device="cpu",
+            credits=4,
+            use_segment_pool=True,
+            pool_size_mb=4,
+            slot_size_kb=64,
+        )
+        receiver = ShmRelay(
+            engine_id="receiver",
+            device="cpu",
+            credits=4,
+            use_segment_pool=True,
+            pool_size_mb=4,
+            slot_size_kb=64,
+        )
+        try:
+            t1 = torch.arange(1000, dtype=torch.int32)
+            t2 = torch.arange(50000, dtype=torch.int32)
+            op1 = await sender.put_async(t1, request_id="r1")
+            op2 = await sender.put_async(t2, request_id="r2")
+
+            assert op1.metadata["transfer_info"]["pooled"] is True
+            assert op2.metadata["transfer_info"]["pooled"] is True
+            assert (
+                op1.metadata["transfer_info"]["shm_name"]
+                == op2.metadata["transfer_info"]["shm_name"]
+            )
+            assert (
+                op1.metadata["transfer_info"]["offset"]
+                != op2.metadata["transfer_info"]["offset"]
+            )
+
+            d1 = torch.empty_like(t1)
+            d2 = torch.empty_like(t2)
+            g1 = await receiver.get_async(op1.metadata, d1)
+            g2 = await receiver.get_async(op2.metadata, d2)
+            await g1.wait_for_completion(timeout=1.0)
+            await g2.wait_for_completion(timeout=1.0)
+            assert torch.equal(d1, t1)
+            assert torch.equal(d2, t2)
+
+            op1.mark_receiver_done()
+            op2.mark_receiver_done()
+            await op1.wait_for_completion(timeout=1.0)
+            await op2.wait_for_completion(timeout=1.0)
+
+            # Packed stage_io payload over pooled ShmRelay
+            payload = make_stage_payload(
+                data={"a": torch.randn(32, 64, dtype=torch.bfloat16), "b": torch.arange(17)},
+                request_id="r3",
+            )
+            data_ref, put_op = await stage_io.write_payload(
+                sender, "r3", payload, transport=TransportKind.SHM
+            )
+            restored = await stage_io.read_payload(receiver, "r3", data_ref)
+            assert torch.equal(restored.data["a"], payload.data["a"])
+            assert torch.equal(restored.data["b"], payload.data["b"])
+            put_op.mark_receiver_done()
+            await put_op.wait_for_completion(timeout=1.0)
+        finally:
+            sender.close()
+            receiver.close()
+
+    asyncio.run(scenario())
