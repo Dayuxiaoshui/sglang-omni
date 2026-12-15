@@ -383,7 +383,7 @@ class Qwen3TTSCodecStateArena:
         buffer.index_copy_(0, index, rows.contiguous())
 
 
-    def _validate_usable_slot(self, slot: int, role: str) -> None:
+    def validate_usable_slot(self, slot: int, role: str) -> None:
         if not (0 <= slot < self.scratch_slot):
             raise ValueError(
                 f"Qwen3-TTS codec state {role} slot {slot} is outside [0, {self.scratch_slot})"
@@ -399,8 +399,8 @@ class Qwen3TTSCodecStateArena:
 
     def copy_slot(self, src_slot: int, dst_slot: int) -> None:
         """Copy all incremental codec state (conv histories, transconv overlaps, K/V rings, frame_position) from src_slot to dst_slot in one batched multi-tensor kernel launch."""
-        self._validate_usable_slot(src_slot, "source")
-        self._validate_usable_slot(dst_slot, "destination")
+        self.validate_usable_slot(src_slot, "source")
+        self.validate_usable_slot(dst_slot, "destination")
         if src_slot == dst_slot:
             return
         else:
@@ -418,7 +418,7 @@ class Qwen3TTSCodecStateArena:
             for ring in (*self.key_rings, *self.value_rings)
         ]
         if src_tensors:
-            torch._foreach_copy_(dst_tensors, src_tensors)
+            torch._foreach_copy_(dst_tensors, src_tensors)  # noqa: leading-underscore
         else:
             pass
         self.storage.frame_positions[dst_slot].copy_(

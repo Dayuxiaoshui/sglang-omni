@@ -11,11 +11,43 @@ In multi-stage speech and omni-modal inference (`Preprocessor -> Thinker -> Talk
 
 Traditional streaming pipelines face three bottlenecks during **full-duplex barge-in (interruption)**, **speculative multi-branch decoding**, and **high-frequency inter-stage tensor transport**:
 
-- **Destructive Rollback & Re-prefill Overhead**: When a user barges in during full-duplex generation or when a speculative audio branch is rejected, truncating the active stream either destroys the session KV history (`reset_history=True`) or requires replaying the streaming codec decoder from frame 0 (`30.4 ms` with CUDA Graph or `144.9 ms` in eager mode for 48 frames on H100).
+- **Destructive Rollback & Re-prefill Overhead**: When a user barges in during full-duplex generation or when a speculative audio branch is rejected, truncating the active stream either destroys the session KV history (`reset_history=True`) or requires replaying the streaming codec decoder from frame 0 (`30.365 ms` with CUDA Graph or `144.862 ms` in eager mode for 48 frames on H100).
 - **Silence-Jitter Cache Misses**: Microphone VAD segmentation routinely introduces `+40 ms` to `+360 ms` of leading silence jitter. Whole-waveform hashing (`compute_media_cache_key`) and fixed-window chunking suffer a **100% cache miss rate** because every subsequent frame offset is shifted.
-- **Per-Transfer `/dev/shm` Syscall Overhead & External C++ ABI Fragility**: Baseline `ShmRelay` allocates and unlinks a new POSIX shared memory file (`SharedMemory(create=True)` + `unlink()`) on every `put_async`/`get_async` call. Meanwhile, external transfer engines such as `mooncake-transfer-engine` hard-link against specific CUDA/RDMA ABIs (e.g., failing with `libcudart.so.12: cannot open shared object file` on PyTorch 2.10 + CUDA 13 environments) and lack integration with `sglang-omni`'s receiver-ACK-gated slot lifecycle (`DataAckMessage -> mark_receiver_done()`).
+- **Per-Transfer `/dev/shm` Syscall Overhead & External C++ ABI Fragility**: Baseline `ShmRelay` allocates and unlinks a new POSIX shared memory file (`SharedMemory(create=True)` + `unlink()`) on every `put_async`/`get_async` call. Meanwhile, external transfer engines such as `mooncake-transfer-engine` hard-link against specific CUDA/RDMA ABIs (for example, failing with `libcudart.so.12: cannot open shared object file` on PyTorch 2.10 + CUDA 13 environments) and lack integration with `sglang-omni`'s receiver-ACK-gated slot lifecycle (`DataAckMessage -> mark_receiver_done()`).
 
-Inspired by **LayerFS** (*per-step Copy-on-Write overlay snapshots + Content-Defined Chunking + non-destructive branch promotion*) and **Mooncake-TENT** (*pre-mapped persistent memory pools with variable-size contiguous slot allocation*), this design introduces four native primitives into `sglang-omni` without external binary dependencies.
+Inspired by **LayerFS** (*per-step Copy-on-Write overlay snapshots + Content-Defined Chunking + non-destructive branch promotion*) and **Mooncake-TENT** (*pre-mapped persistent memory pools with variable-size contiguous slot allocation*), this design introduces four native primitives into `sglang-omni` without external binary dependencies:
+
+```mermaid
+flowchart LR
+    subgraph Preprocessor["1. Audio Preprocessor"]
+        CDC["Acoustic CDC<br/>(Gear Rolling Hash + xxHash3)"]
+    end
+
+    subgraph Thinker["2. Qwen3-Omni Thinker"]
+        KVRewind["Edit-Chain KV Rewind<br/>(kept_token_count = last_reply_start)"]
+    end
+
+    subgraph Relay["3. Cross-Stage Transport"]
+        PooledSHM["TENT-Pooled ShmRelay<br/>(Persistent /dev/shm + ContiguousSlotAllocator)"]
+        CudaIPC["CudaIpcRelay<br/>(NVLink P2P + Async CUDA Event)"]
+    end
+
+    subgraph Codec["4. Incremental Codec / Vocoder"]
+        ArenaCoW["Qwen3TTSCodecStateArena CoW<br/>(fork_to_reserved / rollback_from_reserved)"]
+    end
+
+    Preprocessor -->|"96.0%-98.7% cache hit under VAD jitter"| Thinker
+    Thinker -->|"52-70 us (Pooled SHM) / 241-414 us (NV18 IPC)"| Relay
+    Relay --> Codec
+    KVRewind -.->|"Barge-in t_ms -> heard_tokens"| ArenaCoW
+```
+
+| Primitive | Module Path | Core Mechanism | Measured Benefit on 2x H100 |
+| :--- | :--- | :--- | :--- |
+| **1. Codec State CoW Overlay** | `sglang_omni/models/qwen3_tts/codec_state_arena.py` | Batched `torch._foreach_copy_` between active CUDA Graph slots and reserved shadow slots | **`94.25 us`** rollback on real `Qwen3-TTS-Tokenizer-12Hz` (**322.2x** vs. CUDA Graph replay, **1,537.0x** vs. Eager replay, `0.00e+00` diff) |
+| **2. Edit-Chain KV Rewind** | `sglang_omni/models/qwen3_omni/thinker_session.py` | Non-destructive KV cursor rewind (`kept_token_count = last_reply_start`, `reset_history=False`) on idle barge-in truncation | Preserves multi-turn prefix KV cache without full session rebuild |
+| **3. Acoustic CDC** | `sglang_omni/preprocessing/cache_key.py` | Frame-level `xxh3_64` + 64-bit Gear rolling hash content-anchored cut points | **96.0% – 98.7%** sample reuse under `+40 ms` to `+360 ms` leading silence jitter (vs. 0.0% for whole-audio/fixed-window) |
+| **4. Pooled `ShmRelay`** | `sglang_omni/relay/shm.py` | Persistent `/dev/shm` segment pool + `ContiguousSlotAllocator` + receiver handle cache + `DataAckMessage` slot reclamation | **4.28x – 7.39x** lower transfer latency across `64 KB – 16 MB` payloads with zero per-transfer syscalls |
 
 ---
 
@@ -26,17 +58,34 @@ Inspired by **LayerFS** (*per-step Copy-on-Write overlay snapshots + Content-Def
 **File**: `sglang_omni/models/qwen3_tts/codec_state_arena.py`
 
 `Qwen3TTSCodecStateArena` manages paged GPU states for `Qwen3TTSIncrementalDecoder` and `Qwen3TTSIncrementalCodecCudaGraphRunner`. For the production `Qwen/Qwen3-TTS-Tokenizer-12Hz` model (`bfloat16`), a single stream slot holds **51 distinct state tensors** totaling **2,548.31 KB (2.49 MB)**:
+
 - `29` causal convolution history buffers (`conv_histories`)
 - `6` transposed convolution overlap buffers (`transconv_overlaps`)
-- `16` attention K/V ring buffers across `8` transformer layers (`k_rings`, `v_rings` with `kv_heads=16, head_dim=64, retained_context=71`)
+- `16` attention K/V ring buffers across `8` transformer layers (`key_rings`, `value_rings` with `kv_heads=16, head_dim=64, retained_context=71`)
 - `1` scalar frame position counter (`frame_positions`)
 
-Because `Qwen3TTSIncrementalCodecCudaGraphRunner` captures static GPU tensor pointers for the active batch slots (`0 .. max_batch_size - 1`), replacing tensors on rollback would invalidate the captured CUDA Graph. Instead, we reserve shadow slots beyond the active batch window (`slot >= max_batch_size`) and perform in-place batched multi-tensor copies via `torch._foreach_copy_`:
+Because `Qwen3TTSIncrementalCodecCudaGraphRunner` captures static GPU tensor pointers for active batch slots, replacing tensors on rollback would invalidate the captured CUDA Graph. Instead, we reserve shadow slots in `reserved_slots` and perform in-place batched multi-tensor copies via `torch._foreach_copy_`:
+
+```mermaid
+sequenceDiagram
+    participant Runner as CUDA Graph Runner (Active Slot 0)
+    participant Arena as Qwen3TTSCodecStateArena
+    participant Shadow as Reserved Shadow Slot (Slot r)
+
+    Runner->>Runner: Decode frames 0..47 (4.0s audio)
+    Runner->>Arena: fork_to_reserved(src_slot=0, reserved_slot=r)
+    Arena->>Shadow: torch._foreach_copy_ (51 tensors, 2.49 MB in 94.60 us)
+    Runner->>Runner: Speculative / streaming decode frames 48..59
+    Note over Runner: User barges in at frame 48!
+    Runner->>Arena: rollback_from_reserved(dst_slot=0, reserved_slot=r)
+    Shadow->>Arena: torch._foreach_copy_ back to Slot 0 (94.25 us)
+    Note over Runner: Slot 0 GPU pointers unchanged -> CUDA Graph replays immediately (diff = 0.00e+00)
+```
 
 ```python
-arena.fork_to_reserved(src_slot=0, dst_reserved_slot=1)
+arena.fork_to_reserved(src_slot=0, reserved_slot=reserved_slot)
 # ... speculative decoding or interrupted streaming frames on slot 0 ...
-arena.rollback_from_reserved(src_reserved_slot=1, dst_slot=0)
+arena.rollback_from_reserved(dst_slot=0, reserved_slot=reserved_slot)
 ```
 
 - **Capture-Safe Pointer Invariance**: All tensor memory addresses bound to slot `0` remain unchanged; CUDA Graph replay resumes immediately after `rollback_from_reserved` with zero re-capture and bitwise-identical waveform output (`max_abs_diff = 0.00e+00`).
@@ -48,12 +97,12 @@ arena.rollback_from_reserved(src_reserved_slot=1, dst_slot=0)
 
 **File**: `sglang_omni/models/qwen3_omni/thinker_session.py`
 
-In full-duplex interactions, a user often interrupts (`truncate_last_reply`) after an assistant reply has already been committed and the session is idle (`session.active_reply is None`). Previously, `QwenThinkerSessionAdapter._apply_control()` always set `reset_history = True` on idle truncation, forcing the engine to discard the entire conversation KV cache and re-prefill from turn 0.
+In full-duplex interactions, a user often interrupts (`qwen.truncate`) after an assistant reply has already been committed and the session is idle (`history.unit is None`). Previously, `QwenThinkerSessionAdapter.truncate()` always set `history.rebuild = True` on committed-reply truncation, forcing `prepare_unit()` to emit `reset_history = True` and re-prefill the entire conversation from turn 0.
 
 Following LayerFS's non-destructive branch pointer promotion model, we introduce opt-in edit-chain KV rewind (`rewind_on_truncate: bool = False`):
 
-- When `rewind_on_truncate=True` and `truncate_last_reply` truncates a committed reply while idle, `ThinkerInputPreparation` records `kept_token_count = history.last_reply_start` (the exact token cursor prior to the truncated reply) while keeping `reset_history = False`.
-- `commit_prepared_input()` propagates `prepared_kept_token_count` to `session.kept_token_count`, allowing the KV cache manager to rewind its active sequence length in O(1) without destroying prior turns' cached KV blocks.
+- When `rewind_on_truncate=True` and `truncate()` cuts a committed reply while no unit is in flight (`inflight is None and history.prepared_reset is None and not history.rebuild`), `history.kept_token_count` is set to `history.last_reply_start` (the exact token cursor prior to the truncated reply) while keeping `history.rebuild = False`.
+- `prepare_unit()` returns `ARSessionPreparation(reset_history=False, kept_token_count=history.last_reply_start)`, allowing the native session KV cache to rewind its cursor in O(1) while `build()` re-prefills only the heard portion of the truncated reply plus the new turn prompt.
 
 ---
 
@@ -61,16 +110,23 @@ Following LayerFS's non-destructive branch pointer promotion model, we introduce
 
 **File**: `sglang_omni/preprocessing/cache_key.py`
 
-To make audio preprocessing caches resilient to leading VAD silence jitter, `compute_audio_cdc_chunks()` applies Content-Defined Chunking (CDC) over acoustic frames:
+To make audio preprocessing caches resilient to leading VAD silence jitter, `compute_audio_cdc_chunks()` applies Content-Defined Chunking (CDC) at acoustic frame boundaries:
 
-1. The waveform is quantized to 16-bit PCM grids (`np.clip(np.rint(flat * 32768.0), -32768, 32767).astype(np.int16)`) and partitioned into micro-frames (`frame_samples`, e.g., `640` samples = `40 ms` at 16 kHz).
-2. Each micro-frame is hashed via `xxhash.xxh3_64_intdigest`, and a 64-bit Gear rolling hash (`_CDC_GEAR_TABLE`) advances across frame digests:
+```text
+Original Waveform:        [ Silence 100ms | Speech Chunk A | Speech Chunk B | Speech Chunk C ]
+                                          ^ cut 1          ^ cut 2          ^ cut 3
+Jittered (+120ms VAD):    [ Silence 220ms       | Speech Chunk A | Speech Chunk B | Speech Chunk C ]
+                                                ^ cut 1 (re-synced!) ^ cut 2 (HIT)   ^ cut 3 (HIT)
+```
+
+1. The contiguous waveform is scanned in micro-frames of `frame_samples` (default `1920` samples or `640` samples for 40 ms 16 kHz frames).
+2. Each frame's raw bytes are hashed via `xxhash.xxh3_64_intdigest(frame_bytes)`, and a 64-bit Gear rolling hash (`_CDC_GEAR_TABLE`) advances across frame digests:
    ```python
-   rolling = ((rolling << 1) + _CDC_GEAR_TABLE[frame_digest & 0xFF]) & _ MASK_64
+   rolling = ((rolling << 1) + _CDC_GEAR_TABLE[frame_hash & 0xFF]) & 0xFFFFFFFFFFFFFFFF
    ```
-3. Chunk boundaries are declared deterministically whenever `(rolling & mask) == 0` (Once `chunk_len >= min_chunk_samples`) or `chunk_len >= max_chunk_samples`. Each resulting `AcousticCDCChunk(key, start_sample, num_samples)` carries a content-addressed SHA-256 digest (`cdc:<sha256>`).
+3. Chunk boundaries are declared deterministically whenever `(rolling & mask) == 0` (once `frames_in_chunk >= min_frames`) or `frames_in_chunk >= max_frames`. Each resulting `AcousticCDCChunk(start_sample, end_sample, digest)` carries a content-addressed `xxh3_64` hex digest.
 
-Because cut points are anchored to local acoustic energy transitions rather than absolute sample index `0`, any leading silence jitter (`+40 ms` to `+360 ms`) only affects the first chunk boundary; all subsequent speech chunks immediately re-synchronize and hit the cache (**96.0% – 98.7% sample reuse**).
+Because cut points are anchored to local acoustic transitions rather than absolute sample index `0`, any leading silence jitter (`+40 ms` to `+360 ms`) only affects the leading silence chunk; all subsequent speech chunks immediately re-synchronize and hit the cache (**96.0% – 98.7% sample reuse**).
 
 ---
 
@@ -80,16 +136,35 @@ Because cut points are anchored to local acoustic energy transitions rather than
 
 Rather than introducing `mooncake-transfer-engine` as an external C++ dependency—which introduces CUDA 12/13 ABI incompatibilities and bypasses `sglang-omni`'s `DataAckMessage` lifecycle—we absorbed Mooncake-TENT's core architectural principle (**pre-mapped persistent memory segment pooling + variable-size slot sub-allocation**) directly into `ShmRelay`:
 
-- **Persistent Pre-Mapped Segment Pool (`use_segment_pool=True`)**: On initialization, `ShmRelay` allocates a single persistent `/dev/shm` segment (`pool_size_mb`, default 64 MB) wrapped as a `torch.uint8` view (`self._pool_tensor`).
-- **Variable-Size `ContiguousSlotAllocator`**: Reuses `ContiguousSlotAllocator` from `sglang_omni/relay/cuda_ipc.py` (`slot_size_kb`, default 64 KB) to sub-allocate contiguous byte ranges `[offset, offset + alloc_size)` inside the persistent segment without syscalls on the hot path.
-- **Receiver-Side Handle Caching (`_remote_pool_cache`)**: The receiving stage attaches to the sender's pool segment once (`_shm.SharedMemory(name=shm_name, create=False)`), caches the mapping in `_remote_pool_cache`, and reads `pool_tensor.narrow(0, offset, data_size)` directly via `stage_io.read_payload()`.
-- **ACK-Gated Reclamation (`mark_receiver_done`)**: Unlike `MooncakeRelay`'s immediate credit release, pooled `ShmRelay` holds the allocated slot range until `CommEngine` delivers the receiver's `DataAckMessage` and invokes `mark_receiver_done(metadata)`, preventing premature slot overwrite under backpressure.
+```mermaid
+sequenceDiagram
+    participant Producer as Producer Stage (ShmRelay)
+    participant Pool as Persistent /dev/shm Pool + ContiguousSlotAllocator
+    participant ZMQ as ZMQ Control Plane
+    participant Consumer as Consumer Stage (ShmRelay)
+
+    Note over Producer,Pool: Initialization: single _shm.SharedMemory(create=True, size=pool_bytes)
+    Producer->>Pool: slot_allocator.acquire_async(num_slots) -> offset
+    Producer->>Pool: Copy tensor / packed chunks into pool_tensor[offset : offset + size]
+    Producer->>ZMQ: DataReadyMessage(shm_name, offset, size, pooled=True)
+    ZMQ->>Consumer: Deliver DataReadyMessage
+    Consumer->>Consumer: Lookup shm_name in remote_pool_cache (mmap once, reuse forever)
+    Consumer->>Pool: Read pool_buf[offset : offset + size] into dest_tensor
+    Consumer->>ZMQ: DataAckMessage
+    ZMQ->>Producer: mark_receiver_done() -> slot_allocator.release(offset, num_slots)
+```
+
+- **Persistent Pre-Mapped Segment Pool (`use_segment_pool=True`)**: On initialization, `ShmRelay` allocates a single persistent `/dev/shm` segment (`pool_size_mb`, default 64 MB) wrapped as a `torch.uint8` view (`self.pool_tensor`).
+- **Variable-Size `ContiguousSlotAllocator`**: Reuses `ContiguousSlotAllocator` from `sglang_omni/relay/cuda_ipc.py` (`slot_size_kb`, default 64 KB) to sub-allocate contiguous byte ranges `[offset, offset + size_bytes)` inside the persistent segment without `/dev/shm` syscalls on the hot path.
+- **Receiver-Side Handle Caching (`remote_pool_cache`)**: The receiving stage attaches to the sender's pool segment once (`_shm.SharedMemory(name=shm_name)`), caches the mapping in `remote_pool_cache`, and reads the slice at `offset` directly without closing or unlinking the shared pool.
+- **ACK-Gated Reclamation (`mark_receiver_done`)**: Unlike `MooncakeRelay`'s immediate credit release, pooled `ShmRelay` holds the allocated slot range until `CommEngine` delivers the receiver's `DataAckMessage` and resolves `receiver_done`, preventing premature slot overwrite under backpressure.
 
 ---
 
 ## 3. Experimental Evaluation on 2x H100 (`host-85-234-79-62`)
 
 ### 3.1 Hardware & Software Configuration
+
 - **Node**: `host-85-234-79-62`
 - **GPUs**: 2x NVIDIA H100 80GB HBM3 interconnected via 18-link NVLink (`NV18`)
 - **NIC**: Mellanox ConnectX-7 400Gb/s RoCE (`mlx5_0`)
@@ -138,6 +213,7 @@ Measured end-to-end `StagePayload` serialization, transport, deserialization, an
 | **16,384 KB (16 MB)** | 12,349.8 us | **1,671.4 us** | **7.39x** | **414.4 us** | **40.49 GB/s** (**29.80x**) |
 
 **Key Takeaways**:
+
 1. **CPU/Hybrid Stage Transport (`64 KB – 16 MB`)**: Absorbing Mooncake-TENT's persistent segment pool + `ContiguousSlotAllocator` into `ShmRelay` reduces end-to-end transfer latency by **4.28x – 7.39x** with zero external dependencies.
 2. **GPU-to-GPU Cross-Process Stage Transport (`>= 256 KB`)**: `sglang-omni`'s native `CudaIpcRelay` over NVLink (`NV18`) achieves **40.49 GB/s** at 16 MB (**29.80x** faster than baseline `ShmRelay`).
 
@@ -145,7 +221,7 @@ Measured end-to-end `StagePayload` serialization, transport, deserialization, an
 
 ## 4. Verification & Unit Test Suite
 
-All unit tests pass on `host-85-234-79-62`:
+All unit tests and repository lint hooks pass on `host-85-234-79-62`:
 
 ```bash
 pytest tests/unit_test/qwen3_tts/test_incremental_codec.py \

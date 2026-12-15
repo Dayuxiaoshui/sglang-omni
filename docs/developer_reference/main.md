@@ -21,6 +21,7 @@ HTTP API -> Client -> Coordinator -> Stage -> Scheduler -> ModelRunner -> model 
 | [ModelRunner](./pipeline.md)      | AR forward preparation, model forward dispatch, output extraction                      |
 | [Communication](./communication.md) | Control-plane messages and relay data transfer between stages                         |
 | [TTS Integration](./tts_model_integration.md) | Checklist and lifecycle rules for adding TTS model families                         |
+| [LayerFS CoW & Pooled SHM](../design/layerfs_state_cow_and_pooled_shm.md) | Slot-level CoW rollback, edit-chain KV rewind, acoustic CDC, and pooled SHM relay   |
 
 Refer to the layer-specific document for specific design details.
 

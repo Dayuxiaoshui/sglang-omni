@@ -103,6 +103,8 @@ class ShmPutOperation(ShmOperation):
         self.receiver_done = asyncio.get_running_loop().create_future()
         if shm_obj is not None and not pooled:
             shm_obj.close()
+        else:
+            pass
 
     async def wait_for_completion(self, timeout: float = 30.0) -> None:
         if self.completed:
@@ -114,12 +116,16 @@ class ShmPutOperation(ShmOperation):
         except TimeoutError as exc:
             if not self.pooled:
                 self.unlink_if_present()
+            else:
+                pass
             raise TimeoutError(
                 f"SHM block {self.shm_name} was not consumed in time"
             ) from exc
         except Exception:
             if not self.pooled:
                 self.unlink_if_present()
+            else:
+                pass
             raise
         finally:
             self.completed = True
@@ -140,6 +146,8 @@ class ShmPutOperation(ShmOperation):
     def unlink_if_present(self) -> None:
         if self.pooled:
             return
+        else:
+            pass
         try:
             shm = _shm.SharedMemory(name=self.shm_name)
         except FileNotFoundError:
@@ -185,6 +193,8 @@ class ShmGetOperation(ShmOperation):
                     except FileNotFoundError as exc:
                         raise RuntimeError(f"SHM pool {shm_name} not found.") from exc
                     self.pool_cache[shm_name] = existing_shm
+                else:
+                    pass
                 if size > 0:
                     shm_array = np.ndarray(
                         (size,), dtype=np.uint8, buffer=existing_shm.buf, offset=offset
@@ -196,8 +206,14 @@ class ShmGetOperation(ShmOperation):
                             f"SHM destination has {dest_view.numel()} bytes, "
                             f"but transfer requires {size} bytes"
                         )
+                    else:
+                        pass
                     dest_view[:size].copy_(src_tensor[:size])
+                else:
+                    pass
                 return
+            else:
+                pass
 
             try:
                 existing_shm = _shm.SharedMemory(name=shm_name)
@@ -227,6 +243,8 @@ class ShmGetOperation(ShmOperation):
                         existing_shm.unlink()
                     except FileNotFoundError:
                         logger.debug("SHM block %s was already unlinked", shm_name)
+                else:
+                    pass
 
         finally:
             self.completed = True
@@ -256,21 +274,23 @@ class ShmRelay(Relay):
             if pool_size_mb is not None
             else max(self.slot_size_bytes, 16 * 1024 * 1024)
         )
-        self._pool_shm: _shm.SharedMemory | None = None
-        self._pool_tensor: torch.Tensor | None = None
-        self._slot_allocator: ContiguousSlotAllocator | None = None
-        self._remote_pool_cache: dict[str, _shm.SharedMemory] = {}
+        self.pool_shm: _shm.SharedMemory | None = None
+        self.pool_tensor: torch.Tensor | None = None
+        self.slot_allocator: ContiguousSlotAllocator | None = None
+        self.remote_pool_cache: dict[str, _shm.SharedMemory] = {}
         if self.use_segment_pool:
-            self._init_segment_pool()
+            self.init_segment_pool()
+        else:
+            pass
 
-    def _init_segment_pool(self) -> None:
+    def init_segment_pool(self) -> None:
         slot_count = max(1, self.pool_bytes // self.slot_unit_bytes)
         self.pool_bytes = slot_count * self.slot_unit_bytes
-        self._pool_shm = _shm.SharedMemory(create=True, size=self.pool_bytes)
-        self._pool_tensor = torch.frombuffer(
-            self._pool_shm.buf, dtype=torch.uint8, count=self.pool_bytes
+        self.pool_shm = _shm.SharedMemory(create=True, size=self.pool_bytes)
+        self.pool_tensor = torch.frombuffer(
+            self.pool_shm.buf, dtype=torch.uint8, count=self.pool_bytes
         )
-        self._slot_allocator = ContiguousSlotAllocator(
+        self.slot_allocator = ContiguousSlotAllocator(
             slot_count=slot_count, slot_size=self.slot_unit_bytes
         )
 
@@ -281,32 +301,38 @@ class ShmRelay(Relay):
         dst_rank: int | None = None,
         receiver_id: str | None = None,
     ) -> ShmPutOperation:
-        if self.use_segment_pool and self._pool_shm is not None and self._slot_allocator is not None:
+        if self.use_segment_pool and self.pool_shm is not None and self.slot_allocator is not None:
             flat = tensor.contiguous().view(torch.uint8).reshape(-1)
             size_bytes = int(flat.numel())
             num_slots = max(1, math.ceil(max(size_bytes, 1) / self.slot_unit_bytes))
-            if num_slots <= self._slot_allocator.slot_count:
+            if num_slots <= self.slot_allocator.slot_count:
                 await self.sem.acquire()
                 try:
-                    alloc = await self._slot_allocator.acquire_async(num_slots)
+                    alloc = await self.slot_allocator.acquire_async(num_slots)
                 except BaseException:
                     self.sem.release()
                     raise
                 offset = alloc.offset
                 try:
                     if size_bytes > 0:
-                        assert self._pool_tensor is not None
-                        self._pool_tensor[offset : offset + size_bytes].copy_(flat)
-                    return self._pooled_put_operation(
+                        assert self.pool_tensor is not None
+                        self.pool_tensor[offset : offset + size_bytes].copy_(flat)
+                    else:
+                        pass
+                    return self.pooled_put_operation(
                         offset=offset,
                         num_slots=num_slots,
                         size_bytes=size_bytes,
                         request_id=request_id,
                     )
                 except BaseException:
-                    self._slot_allocator.release(offset, num_slots)
+                    self.slot_allocator.release(offset, num_slots)
                     self.sem.release()
                     raise
+            else:
+                pass
+        else:
+            pass
 
         await self.sem.acquire()
 
@@ -323,34 +349,40 @@ class ShmRelay(Relay):
         self, chunks: list[torch.Tensor], request_id: str | None = None
     ) -> ShmPutOperation:
         """Sends byte chunks as one block, copying each chunk into it once."""
-        if self.use_segment_pool and self._pool_shm is not None and self._slot_allocator is not None:
+        if self.use_segment_pool and self.pool_shm is not None and self.slot_allocator is not None:
             size_bytes = sum(chunk.numel() for chunk in chunks)
             num_slots = max(1, math.ceil(max(size_bytes, 1) / self.slot_unit_bytes))
-            if num_slots <= self._slot_allocator.slot_count:
+            if num_slots <= self.slot_allocator.slot_count:
                 await self.sem.acquire()
                 try:
-                    alloc = await self._slot_allocator.acquire_async(num_slots)
+                    alloc = await self.slot_allocator.acquire_async(num_slots)
                 except BaseException:
                     self.sem.release()
                     raise
                 offset = alloc.offset
                 try:
                     if size_bytes > 0:
-                        assert self._pool_tensor is not None
+                        assert self.pool_tensor is not None
                         torch.cat(
                             chunks,
-                            out=self._pool_tensor[offset : offset + size_bytes],
+                            out=self.pool_tensor[offset : offset + size_bytes],
                         )
-                    return self._pooled_put_operation(
+                    else:
+                        pass
+                    return self.pooled_put_operation(
                         offset=offset,
                         num_slots=num_slots,
                         size_bytes=size_bytes,
                         request_id=request_id,
                     )
                 except BaseException:
-                    self._slot_allocator.release(offset, num_slots)
+                    self.slot_allocator.release(offset, num_slots)
                     self.sem.release()
                     raise
+            else:
+                pass
+        else:
+            pass
 
         await self.sem.acquire()
 
@@ -363,7 +395,7 @@ class ShmRelay(Relay):
             self.sem.release()
             raise
 
-    def _pooled_put_operation(
+    def pooled_put_operation(
         self,
         *,
         offset: int,
@@ -371,17 +403,21 @@ class ShmRelay(Relay):
         size_bytes: int,
         request_id: str | None,
     ) -> ShmPutOperation:
-        assert self._pool_shm is not None and self._slot_allocator is not None
+        assert self.pool_shm is not None and self.slot_allocator is not None
         if request_id is None:
             request_id = str(uuid.uuid4())
-        shm_name = self._pool_shm.name
-        allocator = self._slot_allocator
+        else:
+            pass
+        shm_name = self.pool_shm.name
+        allocator = self.slot_allocator
         released = False
 
         def _release() -> None:
             nonlocal released
             if released:
                 return
+            else:
+                pass
             released = True
             allocator.release(offset, num_slots)
             self.sem.release()
@@ -436,30 +472,32 @@ class ShmRelay(Relay):
         return ShmGetOperation(
             metadata=metadata,
             dest_tensor=dest_tensor,
-            pool_cache=self._remote_pool_cache,
+            pool_cache=self.remote_pool_cache,
         )
 
     def cleanup(self, request_id: str) -> None:
         pass
 
     def close(self) -> None:
-        for cached_shm in self._remote_pool_cache.values():
+        for cached_shm in self.remote_pool_cache.values():
             try:
                 cached_shm.close()
             except Exception:
                 pass
-        self._remote_pool_cache.clear()
-        self._pool_tensor = None
-        if self._pool_shm is not None:
+        self.remote_pool_cache.clear()
+        self.pool_tensor = None
+        if self.pool_shm is not None:
             try:
-                self._pool_shm.close()
+                self.pool_shm.close()
             except Exception:
                 pass
             try:
-                self._pool_shm.unlink()
+                self.pool_shm.unlink()
             except FileNotFoundError:
                 pass
-            self._pool_shm = None
+            self.pool_shm = None
+        else:
+            pass
 
     # Optional hook for tests
     def reset_pool(self):

@@ -261,3 +261,4 @@ Community & Resources
    developer_reference/rl_admin_control.md
    developer_reference/ci_labels.md
    developer_reference/bump_version.md
+   design/layerfs_state_cow_and_pooled_shm.md
